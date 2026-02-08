@@ -1,25 +1,32 @@
-# 氷の国のペンギンちゃん
+# Ice Kingdom Penguin
 
-マリオ風の 2D 横スクロールアクションゲームです。
+A Mario-style 2D side-scrolling action game.
 
-## 起動
+## Run
 
 ```bash
 python3 main.py
 ```
 
-## 操作
+## Controls
 
-- `A` / `←`: 左移動
-- `D` / `→`: 右移動
-- `Space` / `W` / `↑` / `Z`: ジャンプ
-- `R`: リスタート
-- `M`: BGM/SFX ミュート切り替え
+- At startup: Use `Left/Right` to choose mode, then `Enter` to start
+- `A` / `Left`: Move left
+- `D` / `Right`: Move right
+- `Space` / `W` / `Up` / `Z`: Jump
+- `X` / `C` / `F`: Ice attack
+- `I`: Toggle ice form
+- `R`: Restart
+- `M`: Toggle BGM/SFX mute
 
-## ルール
+## Rules
 
-- スターとコインを集める
-- 敵は上から踏むと倒せる
-- 全アイテム回収後にゴールへ到達するとクリア
-- 落下または敵接触でライフ減少
-- BGMと効果音は起動時に自動再生
+- Collect stars and coins
+- Defeat enemies by stomping from above (3 ground types + 1 flying type)
+- In ice form, use ice attack to blast enemies away (with cooldown)
+- Clear by collecting all required items and reaching the goal
+- Falling or touching enemies reduces lives
+- Mode select: Easy / Normal / Hard
+- Collect one star or coin to unlock double jump
+- Defeated enemies may drop healing items
+- BGM and sound effects play automatically at startup

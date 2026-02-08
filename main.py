@@ -20,6 +20,7 @@ FPS = 60
 GRAVITY = 2300.0
 AUDIO_RATE = 44100
 AUDIO_BUFFER = 512
+ICE_FORM_DURATION = 5.0
 
 
 PENGUIN_SHEET = "36D4C2BE-D51E-4D95-B450-4FD4E16407C3.png"
@@ -44,6 +45,70 @@ ITEM_BOXES = {
     "heart": (971, 619, 1074, 700),
     "enemy": (975, 335, 1231, 529),
     "goal": (1064, 641, 1496, 962),
+}
+
+PENGUIN_ANIMS = {
+    # row 1: calm walk-like poses -> idle loop
+    "idle": [0, 1, 2, 1],
+    # row 2: clear stepping cycle
+    "walk": [5, 6, 7, 8, 9, 8, 7, 6],
+    # row 4: energetic action poses for high-speed run
+    "run": [15, 16, 17, 18, 17, 16],
+    # row 3: readable airborne poses
+    "jump_up": [12],
+    "jump_mid": [13],
+    "jump_down": [14],
+    # row 5: victory/emote loop
+    "celebrate": [20, 21, 22, 23, 24, 23, 22, 21],
+    # row 6: ice special poses
+    "ice_form": [28, 29, 28, 27],
+    "ice_attack": [27, 29, 27, 28],
+}
+
+PENGUIN_ANIM_RATES = {
+    "idle": 2.8,
+    "walk": 8.6,
+    "run": 13.2,
+    "jump_up": 1.0,
+    "jump_mid": 1.0,
+    "jump_down": 1.0,
+    "celebrate": 7.8,
+    "ice_form": 5.8,
+    "ice_attack": 16.0,
+}
+
+DIFFICULTY_OPTIONS = ["easy", "normal", "hard"]
+DIFFICULTY_SETTINGS = {
+    "easy": {
+        "label": "Easy",
+        "description": "More lives, fewer enemies",
+        "start_lives": 5,
+        "max_lives": 6,
+        "enemy_speed": 0.82,
+        "enemy_positions": [980, 2280, 4020, 5940, 7920],
+        "enemy_mix": ["walker", "blob", "walker", "bat"],
+        "heart_drop_chance": 0.35,
+    },
+    "normal": {
+        "label": "Normal",
+        "description": "Standard balance",
+        "start_lives": 3,
+        "max_lives": 5,
+        "enemy_speed": 1.00,
+        "enemy_positions": [980, 2080, 3450, 5390, 7030, 7920, 8820],
+        "enemy_mix": ["walker", "skater", "blob", "bat"],
+        "heart_drop_chance": 0.2,
+    },
+    "hard": {
+        "label": "Hard",
+        "description": "Fewer lives, more enemies",
+        "start_lives": 2,
+        "max_lives": 4,
+        "enemy_speed": 1.22,
+        "enemy_positions": [860, 1780, 2400, 3520, 4300, 5220, 6100, 7000, 7900, 8800],
+        "enemy_mix": ["walker", "skater", "blob", "bat", "skater", "bat"],
+        "heart_drop_chance": 0.12,
+    },
 }
 
 
@@ -197,6 +262,8 @@ class Collectible:
     rect: pygame.Rect
     surface: pygame.Surface
     kind: str
+    counts_for_goal: bool = True
+    dynamic: bool = False
     picked: bool = False
     phase: float = 0.0
 
@@ -207,6 +274,15 @@ class Collectible:
         if self.kind == "heart":
             return 0
         return 10
+
+
+@dataclass
+class EnemyVariant:
+    key: str
+    frames: list[pygame.Surface]
+    behavior: str
+    base_speed: float
+    size: tuple[int, int]
 
 
 class Player:
@@ -221,6 +297,11 @@ class Player:
         self.anim_timer = 0.0
         self.jump_queued = False
         self.invincible = 0.0
+        self.double_jump_unlocked = False
+        self.jumps_used = 0
+        self.ice_form_timer = 0.0
+        self.ice_attack_timer = 0.0
+        self.ice_cooldown = 0.0
 
     def queue_jump(self) -> None:
         self.jump_queued = True
@@ -235,14 +316,50 @@ class Player:
         self.vy = 0.0
         self.on_ground = False
         self.invincible = 0.5
+        self.jumps_used = 0
+        self.ice_form_timer = 0.0
+        self.ice_attack_timer = 0.0
+        self.ice_cooldown = 0.0
+
+    def unlock_double_jump(self) -> None:
+        self.double_jump_unlocked = True
+
+    def toggle_ice_form(self) -> bool:
+        if self.ice_form_timer > 0.0:
+            self.ice_form_timer = 0.0
+            return False
+        self.ice_form_timer = ICE_FORM_DURATION
+        return True
+
+    def try_ice_attack(self) -> bool:
+        if self.ice_cooldown > 0.0 or self.ice_attack_timer > 0.0:
+            return False
+        self.ice_form_timer = max(self.ice_form_timer, 1.1)
+        self.ice_attack_timer = 0.28
+        self.ice_cooldown = 1.5
+        # short dash to make attack feel active
+        self.vx += self.facing * 180.0
+        self.vx = max(-520.0, min(520.0, self.vx))
+        return True
+
+    def ice_attack_rect(self) -> pygame.Rect | None:
+        if self.ice_attack_timer <= 0.0:
+            return None
+        width = 112
+        height = 84
+        cx = self.rect.centerx + self.facing * 58
+        cy = self.rect.centery - 6
+        return pygame.Rect(int(cx - width / 2), int(cy - height / 2), width, height)
 
     def update(
         self,
         dt: float,
         moving: float,
         platforms: list[Platform],
-    ) -> None:
+    ) -> bool:
         move_speed = 390.0
+        if self.ice_form_timer > 0.0:
+            move_speed = 435.0
         accel = 2800.0 if self.on_ground else 1800.0
         decel = 3300.0 if self.on_ground else 1100.0
 
@@ -258,9 +375,17 @@ class Player:
         else:
             self.vx = min(0.0, self.vx + decel * dt)
 
-        if self.jump_queued and self.on_ground:
-            self.vy = -860.0
-            self.on_ground = False
+        jumped = False
+        if self.jump_queued:
+            if self.on_ground:
+                self.vy = -860.0
+                self.on_ground = False
+                self.jumps_used = 1
+                jumped = True
+            elif self.double_jump_unlocked and self.jumps_used < 2:
+                self.vy = -740.0
+                self.jumps_used += 1
+                jumped = True
         self.jump_queued = False
 
         self.vy = min(self.vy + GRAVITY * dt, 980.0)
@@ -291,17 +416,47 @@ class Player:
             self.pos.y = self.rect.y
             self.vy = 0.0
 
+        if self.on_ground:
+            self.jumps_used = 0
+
         self.anim_timer += dt
         self.invincible = max(0.0, self.invincible - dt)
+        self.ice_form_timer = max(0.0, self.ice_form_timer - dt)
+        self.ice_attack_timer = max(0.0, self.ice_attack_timer - dt)
+        self.ice_cooldown = max(0.0, self.ice_cooldown - dt)
+        return jumped
 
-    def current_frame(self) -> pygame.Surface:
-        # filtered frames: 0-4 idle row, 5-9 run row, 20-24 jump row
-        if not self.on_ground:
-            index = 20 if self.vy < 0 else 24
-        elif abs(self.vx) > 35:
-            index = 5 + int(self.anim_timer * 12) % 5
+    def current_frame(self, celebrate: bool = False) -> pygame.Surface:
+        # curated animation sets for cleaner motion
+        if celebrate:
+            anim = "celebrate"
+        elif self.ice_attack_timer > 0.0:
+            anim = "ice_attack"
+        elif self.ice_form_timer > 0.0:
+            anim = "ice_form"
+        elif not self.on_ground:
+            if self.vy < -220:
+                anim = "jump_up"
+            elif self.vy > 260:
+                anim = "jump_down"
+            else:
+                anim = "jump_mid"
         else:
-            index = int(self.anim_timer * 4) % 5
+            speed = abs(self.vx)
+            if speed < 35:
+                anim = "idle"
+            elif speed < 210:
+                anim = "walk"
+            else:
+                anim = "run"
+
+        frames = PENGUIN_ANIMS[anim]
+        rate = PENGUIN_ANIM_RATES[anim]
+        if len(frames) == 1:
+            index = frames[0]
+        else:
+            index = frames[int(self.anim_timer * rate) % len(frames)]
+
         image = self.frames[index]
         if self.facing > 0:
             image = pygame.transform.flip(image, True, False)
@@ -309,20 +464,41 @@ class Player:
 
 
 class Enemy:
-    def __init__(self, x: float, y: float, frames: list[pygame.Surface]) -> None:
-        self.rect = pygame.Rect(int(x), int(y), 60, 54)
+    def __init__(self, x: float, y: float, variant: EnemyVariant, speed_scale: float = 1.0) -> None:
+        self.variant = variant
+        self.rect = pygame.Rect(int(x), int(y), variant.size[0], variant.size[1])
         self.pos = pygame.Vector2(self.rect.x, self.rect.y)
-        self.vx = random.choice([-120.0, 120.0])
+        self.speed_scale = speed_scale
+        self.base_speed = variant.base_speed
+        self.vx = random.choice([-self.base_speed, self.base_speed]) * self.speed_scale
         self.vy = 0.0
-        self.frames = frames
+        self.frames = variant.frames
         self.anim_timer = random.random() * 10.0
+        self.behavior = variant.behavior
+        self.base_y = float(y)
+        self.float_amp = random.uniform(14.0, 24.0)
+        self.float_phase = random.random() * math.tau
         self.alive = True
 
-    def update(self, dt: float, platforms: list[Platform]) -> None:
+    def update(self, dt: float, platforms: list[Platform], world_width: int) -> None:
         if not self.alive:
             return
 
         self.anim_timer += dt
+        if self.behavior == "flyer":
+            self.pos.x += self.vx * dt
+            if self.pos.x < 40:
+                self.pos.x = 40
+                self.vx = abs(self.vx)
+            elif self.pos.x + self.rect.width > world_width - 40:
+                self.pos.x = world_width - 40 - self.rect.width
+                self.vx = -abs(self.vx)
+
+            float_y = self.base_y + math.sin(self.anim_timer * 3.1 + self.float_phase) * self.float_amp
+            self.pos.y = float_y
+            self.rect.x = int(round(self.pos.x))
+            self.rect.y = int(round(self.pos.y))
+            return
 
         self.vy = min(self.vy + GRAVITY * dt, 900.0)
 
@@ -366,7 +542,15 @@ class Enemy:
     def current_frame(self) -> pygame.Surface:
         if not self.frames:
             raise RuntimeError("Enemy frames are not loaded.")
-        return self.frames[int(self.anim_timer * 9.0) % len(self.frames)]
+        if self.behavior == "flyer":
+            speed = 11.0
+        elif self.variant.key == "skater":
+            speed = 10.0
+        elif self.variant.key == "blob":
+            speed = 6.8
+        else:
+            speed = 8.8
+        return self.frames[int(self.anim_timer * speed) % len(self.frames)]
 
 
 class IcePenguinGame:
@@ -376,14 +560,49 @@ class IcePenguinGame:
 
         pygame.init()
         self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
-        pygame.display.set_caption("氷の国のペンギンちゃん")
+        pygame.display.set_caption("Ice Kingdom Penguin")
         self.clock = pygame.time.Clock()
-        self.font = pygame.font.SysFont("Hiragino Sans", 32)
-        self.font_small = pygame.font.SysFont("Hiragino Sans", 24)
+        self.font = self._load_ui_font(32)
+        self.font_small = self._load_ui_font(24)
+        self.font_title = self._load_ui_font(56, bold=True)
+        self.font_mode = self._load_ui_font(30, bold=True)
+        self.font_mode_desc = self._load_ui_font(22)
         self._setup_audio()
+
+        self.difficulty_key = "normal"
+        self.difficulty = DIFFICULTY_SETTINGS[self.difficulty_key]
+        self.mode_menu_index = DIFFICULTY_OPTIONS.index(self.difficulty_key)
+        self.game_state = "playing" if self.headless else "mode_select"
+
+        self.heart_surface: pygame.Surface | None = None
+        self.heart_drop_chance = 0.0
 
         self.assets = self._load_assets()
         self._build_world()
+
+    def _load_ui_font(self, size: int, *, bold: bool = False) -> pygame.font.Font:
+        # Prefer JP-capable fonts to avoid garbled text on different OS.
+        preferred_names = [
+            "Hiragino Sans",
+            "Hiragino Kaku Gothic ProN",
+            "Yu Gothic UI",
+            "Yu Gothic",
+            "Meiryo",
+            "Noto Sans CJK JP",
+            "Noto Sans JP",
+            "Source Han Sans JP",
+            "IPAexGothic",
+            "TakaoGothic",
+            "MS Gothic",
+        ]
+        for name in preferred_names:
+            path = pygame.font.match_font(name, bold=bold)
+            if path:
+                try:
+                    return pygame.font.Font(path, size)
+                except Exception:
+                    continue
+        return pygame.font.Font(None, size)
 
     def _setup_audio(self) -> None:
         self.audio_enabled = False
@@ -412,94 +631,141 @@ class IcePenguinGame:
         self.bgm_channel.play(bgm, loops=-1)
 
     def _build_bgm_sound(self) -> pygame.mixer.Sound:
-        bpm = 148.0
+        bpm = 136.0
         lead = array.array("h")
-        harmony = array.array("h")
+        counter = array.array("h")
+        pad = array.array("h")
         bass = array.array("h")
+        arp = array.array("h")
+        sparkle = array.array("h")
+        rhythm = array.array("h")
 
-        lead_a = [
-            ("E5", 0.5),
-            ("G5", 0.5),
-            ("A5", 1.0),
-            ("G5", 0.5),
-            ("E5", 0.5),
-            ("D5", 1.0),
-            ("C5", 0.5),
-            ("D5", 0.5),
-            ("E5", 1.0),
-            ("D5", 0.5),
-            ("B4", 0.5),
-            ("A4", 1.0),
-        ]
-        lead_b = [
-            ("E5", 0.5),
-            ("G5", 0.5),
-            ("A5", 1.0),
-            ("B5", 0.5),
-            ("A5", 0.5),
-            ("G5", 1.0),
-            ("E5", 0.5),
-            ("D5", 0.5),
-            ("C5", 1.0),
-            ("D5", 0.5),
-            ("E5", 0.5),
-            ("B4", 1.0),
-        ]
+        layout = ["I", "A", "B", "A", "C", "A", "B", "D", "C", "E", "A", "F", "C", "G", "B", "H"]
 
-        harmony_a = [
-            ("C5", 1.0),
-            ("B4", 1.0),
-            ("A4", 1.0),
-            ("G4", 1.0),
-            ("A4", 1.0),
-            ("G4", 1.0),
-            ("E4", 1.0),
-            ("R", 1.0),
-        ]
-        harmony_b = [
-            ("C5", 1.0),
-            ("B4", 1.0),
-            ("A4", 1.0),
-            ("G4", 1.0),
-            ("E4", 1.0),
-            ("G4", 1.0),
-            ("A4", 1.0),
-            ("R", 1.0),
-        ]
+        def render_layout(
+            track: array.array,
+            motifs: dict[str, list[tuple[str, float]]],
+            *,
+            wave: str,
+            volume: float,
+            staccato: float,
+            transpose: int = 0,
+        ) -> None:
+            for key in layout:
+                append_note_sequence(
+                    track,
+                    motifs[key],
+                    bpm=bpm,
+                    wave=wave,
+                    volume=volume,
+                    staccato=staccato,
+                    transpose=transpose,
+                )
 
-        bass_a = [
-            ("E3", 1.0),
-            ("E3", 1.0),
-            ("C3", 1.0),
-            ("D3", 1.0),
-            ("A2", 1.0),
-            ("A2", 1.0),
-            ("B2", 1.0),
-            ("B2", 1.0),
-        ]
-        bass_b = [
-            ("E3", 1.0),
-            ("E3", 1.0),
-            ("D3", 1.0),
-            ("D3", 1.0),
-            ("C3", 1.0),
-            ("C3", 1.0),
-            ("B2", 1.0),
-            ("B2", 1.0),
-        ]
+        lead_motifs = {
+            "I": [("R", 2.0), ("E5", 0.5), ("G5", 0.5), ("A5", 1.0), ("B5", 1.0), ("A5", 1.0), ("G5", 1.0), ("E5", 1.0)],
+            "A": [("E5", 0.5), ("G5", 0.5), ("A5", 1.0), ("G5", 0.5), ("E5", 0.5), ("D5", 1.0), ("C5", 0.5), ("D5", 0.5), ("E5", 1.0), ("G5", 0.5), ("A5", 0.5), ("B5", 1.0)],
+            "B": [("E5", 0.5), ("G5", 0.5), ("A5", 1.0), ("B5", 0.5), ("C6", 0.5), ("B5", 1.0), ("A5", 0.5), ("G5", 0.5), ("E5", 1.0), ("D5", 0.5), ("E5", 0.5), ("G5", 1.0)],
+            "C": [("D5", 0.5), ("F5", 0.5), ("A5", 1.0), ("G5", 1.0), ("E5", 0.5), ("D5", 0.5), ("C5", 1.0), ("D5", 0.5), ("E5", 0.5), ("D5", 1.0), ("C5", 1.0)],
+            "D": [("A5", 0.5), ("B5", 0.5), ("C6", 1.0), ("E6", 0.5), ("D6", 0.5), ("C6", 1.0), ("A5", 0.5), ("B5", 0.5), ("C6", 1.0), ("B5", 0.5), ("A5", 0.5), ("G5", 1.0)],
+            "E": [("R", 1.0), ("E5", 0.5), ("G5", 0.5), ("A5", 1.0), ("R", 0.5), ("A5", 0.5), ("G5", 1.0), ("E5", 0.5), ("D5", 0.5), ("C5", 1.0), ("D5", 1.0)],
+            "F": [("E5", 0.5), ("G5", 0.5), ("A5", 1.0), ("B5", 0.5), ("C6", 0.5), ("D6", 1.0), ("C6", 0.5), ("B5", 0.5), ("A5", 1.0), ("G5", 0.5), ("E5", 0.5), ("D5", 1.0)],
+            "G": [("A5", 0.5), ("B5", 0.5), ("C6", 1.0), ("B5", 0.5), ("A5", 0.5), ("G5", 1.0), ("E5", 0.5), ("G5", 0.5), ("A5", 1.0), ("G5", 0.5), ("E5", 0.5), ("D5", 1.0)],
+            "H": [("E5", 0.5), ("G5", 0.5), ("A5", 1.0), ("B5", 0.5), ("A5", 0.5), ("G5", 1.0), ("E5", 0.5), ("D5", 0.5), ("C5", 1.0), ("D5", 0.5), ("E5", 0.5), ("C5", 1.0)],
+        }
+        counter_motifs = {
+            "I": [("R", 8.0)],
+            "A": [("R", 2.0), ("C5", 1.0), ("B4", 1.0), ("A4", 1.0), ("G4", 1.0), ("A4", 1.0), ("R", 1.0)],
+            "B": [("R", 2.0), ("D5", 1.0), ("C5", 1.0), ("B4", 1.0), ("A4", 1.0), ("G4", 1.0), ("R", 1.0)],
+            "C": [("R", 2.0), ("A4", 1.0), ("G4", 1.0), ("F4", 1.0), ("E4", 1.0), ("F4", 1.0), ("R", 1.0)],
+            "D": [("R", 1.0), ("E5", 1.0), ("G5", 1.0), ("A5", 1.0), ("G5", 1.0), ("E5", 1.0), ("D5", 1.0), ("R", 1.0)],
+            "E": [("R", 4.0), ("C5", 1.0), ("D5", 1.0), ("E5", 1.0), ("R", 1.0)],
+            "F": [("R", 1.0), ("G5", 1.0), ("A5", 1.0), ("B5", 1.0), ("A5", 1.0), ("G5", 1.0), ("E5", 1.0), ("R", 1.0)],
+            "G": [("R", 2.0), ("C5", 1.0), ("D5", 1.0), ("E5", 1.0), ("G5", 1.0), ("R", 2.0)],
+            "H": [("R", 2.0), ("B4", 1.0), ("A4", 1.0), ("G4", 1.0), ("E4", 1.0), ("R", 2.0)],
+        }
+        pad_motifs = {
+            "I": [("A3", 2.0), ("C4", 2.0), ("E4", 2.0), ("D4", 2.0)],
+            "A": [("A3", 2.0), ("C4", 2.0), ("E4", 2.0), ("G4", 2.0)],
+            "B": [("E3", 2.0), ("G3", 2.0), ("B3", 2.0), ("D4", 2.0)],
+            "C": [("F3", 2.0), ("A3", 2.0), ("C4", 2.0), ("E4", 2.0)],
+            "D": [("D3", 2.0), ("F3", 2.0), ("A3", 2.0), ("C4", 2.0)],
+            "E": [("A3", 2.0), ("E4", 2.0), ("C4", 2.0), ("E4", 2.0)],
+            "F": [("G3", 2.0), ("B3", 2.0), ("D4", 2.0), ("E4", 2.0)],
+            "G": [("F3", 2.0), ("A3", 2.0), ("C4", 2.0), ("D4", 2.0)],
+            "H": [("C4", 2.0), ("G3", 2.0), ("E3", 2.0), ("C4", 2.0)],
+        }
+        bass_motifs = {
+            "I": [("A2", 1.0), ("A2", 1.0), ("E2", 1.0), ("E2", 1.0), ("F2", 1.0), ("F2", 1.0), ("C2", 1.0), ("C2", 1.0)],
+            "A": [("A2", 1.0), ("A2", 1.0), ("E2", 1.0), ("E2", 1.0), ("F2", 1.0), ("F2", 1.0), ("C2", 1.0), ("C2", 1.0)],
+            "B": [("E2", 1.0), ("E2", 1.0), ("B1", 1.0), ("B1", 1.0), ("D2", 1.0), ("D2", 1.0), ("A1", 1.0), ("A1", 1.0)],
+            "C": [("F2", 1.0), ("F2", 1.0), ("C2", 1.0), ("C2", 1.0), ("D2", 1.0), ("D2", 1.0), ("A1", 1.0), ("A1", 1.0)],
+            "D": [("D2", 1.0), ("D2", 1.0), ("A1", 1.0), ("A1", 1.0), ("E2", 1.0), ("E2", 1.0), ("B1", 1.0), ("B1", 1.0)],
+            "E": [("A1", 1.0), ("R", 1.0), ("E2", 1.0), ("R", 1.0), ("F2", 1.0), ("R", 1.0), ("E2", 1.0), ("R", 1.0)],
+            "F": [("G2", 1.0), ("G2", 1.0), ("D2", 1.0), ("D2", 1.0), ("E2", 1.0), ("E2", 1.0), ("A1", 1.0), ("A1", 1.0)],
+            "G": [("F2", 1.0), ("F2", 1.0), ("C2", 1.0), ("C2", 1.0), ("D2", 1.0), ("D2", 1.0), ("A1", 1.0), ("A1", 1.0)],
+            "H": [("C2", 1.0), ("C2", 1.0), ("G1", 1.0), ("G1", 1.0), ("A1", 1.0), ("A1", 1.0), ("E2", 1.0), ("E2", 1.0)],
+        }
+        arp_motifs = {
+            "I": [("A4", 0.5), ("C5", 0.5), ("E5", 0.5), ("C5", 0.5), ("E5", 0.5), ("A5", 0.5), ("E5", 0.5), ("C5", 0.5), ("F4", 0.5), ("A4", 0.5), ("C5", 0.5), ("A4", 0.5), ("C5", 0.5), ("F5", 0.5), ("C5", 0.5), ("A4", 0.5)],
+            "A": [("A4", 0.5), ("C5", 0.5), ("E5", 0.5), ("C5", 0.5), ("E5", 0.5), ("A5", 0.5), ("E5", 0.5), ("C5", 0.5), ("A4", 0.5), ("C5", 0.5), ("E5", 0.5), ("C5", 0.5), ("G4", 0.5), ("B4", 0.5), ("D5", 0.5), ("B4", 0.5)],
+            "B": [("E4", 0.5), ("G4", 0.5), ("B4", 0.5), ("G4", 0.5), ("B4", 0.5), ("E5", 0.5), ("B4", 0.5), ("G4", 0.5), ("D4", 0.5), ("F4", 0.5), ("A4", 0.5), ("F4", 0.5), ("A4", 0.5), ("D5", 0.5), ("A4", 0.5), ("F4", 0.5)],
+            "C": [("F4", 0.5), ("A4", 0.5), ("C5", 0.5), ("A4", 0.5), ("C5", 0.5), ("F5", 0.5), ("C5", 0.5), ("A4", 0.5), ("D4", 0.5), ("F4", 0.5), ("A4", 0.5), ("F4", 0.5), ("A4", 0.5), ("D5", 0.5), ("A4", 0.5), ("F4", 0.5)],
+            "D": [("D4", 0.5), ("F4", 0.5), ("A4", 0.5), ("F4", 0.5), ("A4", 0.5), ("D5", 0.5), ("A4", 0.5), ("F4", 0.5), ("E4", 0.5), ("G4", 0.5), ("B4", 0.5), ("G4", 0.5), ("B4", 0.5), ("E5", 0.5), ("B4", 0.5), ("G4", 0.5)],
+            "E": [("A4", 0.5), ("E5", 0.5), ("C5", 0.5), ("E5", 0.5), ("A5", 0.5), ("E5", 0.5), ("C5", 0.5), ("E5", 0.5), ("F4", 0.5), ("C5", 0.5), ("A4", 0.5), ("C5", 0.5), ("E5", 0.5), ("C5", 0.5), ("A4", 0.5), ("C5", 0.5)],
+            "F": [("G4", 0.5), ("B4", 0.5), ("D5", 0.5), ("B4", 0.5), ("D5", 0.5), ("G5", 0.5), ("D5", 0.5), ("B4", 0.5), ("E4", 0.5), ("G4", 0.5), ("B4", 0.5), ("G4", 0.5), ("B4", 0.5), ("E5", 0.5), ("B4", 0.5), ("G4", 0.5)],
+            "G": [("F4", 0.5), ("A4", 0.5), ("C5", 0.5), ("A4", 0.5), ("C5", 0.5), ("F5", 0.5), ("C5", 0.5), ("A4", 0.5), ("D4", 0.5), ("F4", 0.5), ("A4", 0.5), ("F4", 0.5), ("A4", 0.5), ("D5", 0.5), ("A4", 0.5), ("F4", 0.5)],
+            "H": [("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5), ("G4", 0.5), ("C5", 0.5), ("G4", 0.5), ("E4", 0.5), ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5), ("E4", 0.5), ("A4", 0.5), ("E4", 0.5), ("C4", 0.5)],
+        }
+        sparkle_motifs = {
+            "I": [("R", 8.0)],
+            "A": [("E6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5), ("A6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5),
+                  ("E6", 0.5), ("R", 0.5), ("D6", 0.5), ("R", 0.5), ("C6", 0.5), ("R", 0.5), ("D6", 0.5), ("R", 0.5)],
+            "B": [("G6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5), ("D6", 0.5), ("R", 0.5), ("C6", 0.5), ("R", 0.5),
+                  ("E6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5), ("A6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5)],
+            "C": [("F6", 0.5), ("R", 0.5), ("A6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5),
+                  ("D6", 0.5), ("R", 0.5), ("C6", 0.5), ("R", 0.5), ("D6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5)],
+            "D": [("A6", 0.5), ("R", 0.5), ("B6", 0.5), ("R", 0.5), ("C7", 0.5), ("R", 0.5), ("B6", 0.5), ("R", 0.5),
+                  ("A6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5), ("D6", 0.5), ("R", 0.5)],
+            "E": [("R", 4.0), ("E6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5), ("A6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5)],
+            "F": [("G6", 0.5), ("R", 0.5), ("B6", 0.5), ("R", 0.5), ("A6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5),
+                  ("E6", 0.5), ("R", 0.5), ("D6", 0.5), ("R", 0.5), ("C6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5)],
+            "G": [("F6", 0.5), ("R", 0.5), ("A6", 0.5), ("R", 0.5), ("C7", 0.5), ("R", 0.5), ("A6", 0.5), ("R", 0.5),
+                  ("G6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5), ("D6", 0.5), ("R", 0.5), ("C6", 0.5), ("R", 0.5)],
+            "H": [("C6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5),
+                  ("A6", 0.5), ("R", 0.5), ("G6", 0.5), ("R", 0.5), ("E6", 0.5), ("R", 0.5), ("C6", 0.5), ("R", 0.5)],
+        }
 
-        for _ in range(2):
-            append_note_sequence(lead, lead_a, bpm=bpm, wave="triangle", volume=0.42, staccato=0.86)
-            append_note_sequence(lead, lead_b, bpm=bpm, wave="triangle", volume=0.42, staccato=0.86)
-            append_note_sequence(harmony, harmony_a, bpm=bpm, wave="sine", volume=0.26, staccato=0.94)
-            append_note_sequence(harmony, harmony_b, bpm=bpm, wave="sine", volume=0.26, staccato=0.94)
-            append_note_sequence(bass, bass_a, bpm=bpm, wave="square", volume=0.33, staccato=0.88)
-            append_note_sequence(bass, bass_b, bpm=bpm, wave="square", volume=0.33, staccato=0.88)
+        render_layout(lead, lead_motifs, wave="triangle", volume=0.40, staccato=0.87)
+        render_layout(counter, counter_motifs, wave="sine", volume=0.24, staccato=0.92)
+        render_layout(pad, pad_motifs, wave="sine", volume=0.18, staccato=0.98)
+        render_layout(bass, bass_motifs, wave="square", volume=0.34, staccato=0.90)
+        render_layout(arp, arp_motifs, wave="triangle", volume=0.20, staccato=0.78)
+        render_layout(sparkle, sparkle_motifs, wave="triangle", volume=0.14, staccato=0.62)
 
-        lead.extend(make_silence(0.02))
-        harmony.extend(make_silence(0.02))
-        bass.extend(make_silence(0.02))
-        data = mix_tracks([lead, harmony, bass], volume=0.92)
+        rhythm_events: list[tuple[str, float]] = []
+        bars = len(layout) * 2
+        for bar in range(bars):
+            if bar % 4 in (0, 2):
+                rhythm_events.extend([("C6", 0.25), ("R", 0.25), ("C6", 0.25), ("R", 0.25)])
+                rhythm_events.extend([("C6", 0.25), ("R", 0.25), ("C6", 0.25), ("R", 0.25)])
+                rhythm_events.extend([("C6", 0.25), ("R", 0.25), ("C6", 0.25), ("R", 0.25)])
+                rhythm_events.extend([("C6", 0.25), ("R", 0.25), ("C6", 0.25), ("R", 0.25)])
+            else:
+                rhythm_events.extend([("R", 0.25), ("C6", 0.25), ("R", 0.25), ("C6", 0.25)])
+                rhythm_events.extend([("R", 0.25), ("C6", 0.25), ("R", 0.25), ("C6", 0.25)])
+                rhythm_events.extend([("R", 0.25), ("C6", 0.25), ("R", 0.25), ("C6", 0.25)])
+                rhythm_events.extend([("R", 0.25), ("C6", 0.25), ("R", 0.25), ("C6", 0.25)])
+        append_note_sequence(rhythm, rhythm_events, bpm=bpm, wave="square", volume=0.08, staccato=0.20, transpose=12)
+
+        lead.extend(make_silence(0.03))
+        counter.extend(make_silence(0.03))
+        pad.extend(make_silence(0.03))
+        bass.extend(make_silence(0.03))
+        arp.extend(make_silence(0.03))
+        sparkle.extend(make_silence(0.03))
+        rhythm.extend(make_silence(0.03))
+        data = mix_tracks([lead, counter, pad, bass, arp, sparkle, rhythm], volume=0.90)
         return pygame.mixer.Sound(buffer=data)
 
     def _build_sound_bank(self) -> tuple[dict[str, pygame.mixer.Sound], dict[str, float]]:
@@ -595,6 +861,31 @@ class IcePenguinGame:
         sounds["clear"] = pygame.mixer.Sound(buffer=clear.tobytes())
         volumes["clear"] = 0.72
 
+        ice_cast = array.array("h")
+        append_note_sequence(
+            ice_cast,
+            [("A5", 0.2), ("C6", 0.2), ("E6", 0.3)],
+            bpm=210.0,
+            wave="triangle",
+            volume=0.56,
+            staccato=0.9,
+        )
+        sounds["ice_cast"] = pygame.mixer.Sound(buffer=ice_cast.tobytes())
+        volumes["ice_cast"] = 0.72
+
+        ice_hit = synth_wave(
+            0.20,
+            920.0,
+            wave="triangle",
+            frequency_end=280.0,
+            volume=0.68,
+            attack=0.0,
+            release=0.1,
+            noise_mix=0.06,
+        )
+        sounds["ice_hit"] = pygame.mixer.Sound(buffer=ice_hit.tobytes())
+        volumes["ice_hit"] = 0.74
+
         return sounds, volumes
 
     def _play_sfx(self, name: str) -> None:
@@ -616,8 +907,14 @@ class IcePenguinGame:
         volume = 0.0 if self.audio_muted else 0.38
         if self.bgm_channel is not None:
             self.bgm_channel.set_volume(volume)
-        self.message_text = "音声 OFF" if self.audio_muted else "音声 ON"
+        self.message_text = "Audio OFF" if self.audio_muted else "Audio ON"
         self.message_timer = 1.0
+
+    def _set_difficulty(self, difficulty_key: str) -> None:
+        if difficulty_key not in DIFFICULTY_SETTINGS:
+            return
+        self.difficulty_key = difficulty_key
+        self.difficulty = DIFFICULTY_SETTINGS[difficulty_key]
 
     def _pil_crop(self, image: Image.Image, box: tuple[int, int, int, int], pad: int = 0) -> Image.Image:
         x0, y0, x1, y1 = box
@@ -749,22 +1046,67 @@ class IcePenguinGame:
         boxes.sort()
         return [(x0, y0, x1, y1) for y0, x0, y1, x1, _ in boxes]
 
+    def _group_boxes_by_rows(
+        self,
+        boxes: list[tuple[int, int, int, int]],
+        row_gap: float,
+        min_per_row: int = 1,
+    ) -> list[list[tuple[int, int, int, int]]]:
+        grouped: list[tuple[float, list[tuple[int, int, int, int]]]] = []
+        for box in sorted(boxes, key=lambda b: (b[1], b[0])):
+            center_y = (box[1] + box[3]) * 0.5
+            if not grouped or abs(center_y - grouped[-1][0]) > row_gap:
+                grouped.append((center_y, [box]))
+            else:
+                mean, row = grouped[-1]
+                row.append(box)
+                next_mean = (mean * (len(row) - 1) + center_y) / len(row)
+                grouped[-1] = (next_mean, row)
+        rows = [sorted(row, key=lambda b: b[0]) for _, row in grouped if len(row) >= min_per_row]
+        return rows
+
+    def _build_uniform_frames(
+        self,
+        source: Image.Image,
+        boxes: list[tuple[int, int, int, int]],
+        out_size: tuple[int, int],
+        *,
+        limit: int,
+        pingpong: bool = False,
+    ) -> list[pygame.Surface]:
+        selected = sorted(boxes, key=lambda b: b[0])[:limit]
+        crops = [self._pil_crop(source, box, pad=2) for box in selected]
+        if not crops:
+            return []
+
+        max_w = max(c.width for c in crops)
+        max_h = max(c.height for c in crops)
+        frames: list[pygame.Surface] = []
+        for crop in crops:
+            canvas = Image.new("RGBA", (max_w, max_h), (0, 0, 0, 0))
+            x = (max_w - crop.width) // 2
+            y = max_h - crop.height
+            canvas.alpha_composite(crop, (x, y))
+            frames.append(self._scaled(self._pil_to_surface(canvas), out_size[0], out_size[1]))
+
+        if pingpong and len(frames) >= 3:
+            frames = frames + frames[-2:0:-1]
+        return frames
+
     def _load_assets(self) -> dict[str, object]:
         penguin_image = Image.open(self.asset_dir / PENGUIN_SHEET).convert("RGBA")
         penguin_boxes = self._extract_alpha_components(penguin_image, min_pixels=300)
-        penguin_frames: list[pygame.Surface] = []
-        for box in penguin_boxes:
-            x0, y0, x1, y1 = box
-            w = x1 - x0 + 1
-            h = y1 - y0 + 1
-            # keep only major character frames (skip tiny effects artifacts)
-            if not (120 <= w <= 230 and 150 <= h <= 230):
-                continue
-            frame = self._pil_crop(penguin_image, box, pad=2)
-            surf = pygame.transform.smoothscale(self._pil_to_surface(frame), (92, 92))
-            penguin_frames.append(surf)
+        penguin_boxes = [
+            box
+            for box in penguin_boxes
+            if 120 <= (box[2] - box[0] + 1) <= 230 and 150 <= (box[3] - box[1] + 1) <= 230
+        ]
+        penguin_rows = self._group_boxes_by_rows(penguin_boxes, row_gap=120.0, min_per_row=4)
+        penguin_sequence = [box for row in penguin_rows for box in row[:5]]
+        penguin_frames = self._build_uniform_frames(penguin_image, penguin_sequence, (92, 92), limit=len(penguin_sequence))
 
-        if len(penguin_frames) < 25:
+        required = max(idx for seq in PENGUIN_ANIMS.values() for idx in seq) + 1
+        if len(penguin_frames) < required:
             raise RuntimeError("Penguin animation frames could not be extracted from sprite sheet.")
 
         terrain_image = self._strip_checker_bg(Image.open(self.asset_dir / TERRAIN_SHEET))
@@ -780,30 +1122,71 @@ class IcePenguinGame:
             item_surfaces[key] = self._pil_to_surface(crop)
 
         enemy_image = self._strip_light_bg(Image.open(self.asset_dir / ENEMY_SHEET))
-        enemy_boxes = self._extract_alpha_components(enemy_image, min_pixels=500)
         enemy_boxes = [
             box
-            for box in enemy_boxes
-            if box[1] < 95 and 55 <= (box[2] - box[0] + 1) <= 150 and 50 <= (box[3] - box[1] + 1) <= 120
+            for box in self._extract_alpha_components(enemy_image, min_pixels=420)
+            if 55 <= (box[2] - box[0] + 1) <= 150 and 40 <= (box[3] - box[1] + 1) <= 120
         ]
-        if len(enemy_boxes) < 3:
-            enemy_boxes = [
-                box
-                for box in self._extract_alpha_components(enemy_image, min_pixels=500)
-                if 55 <= (box[2] - box[0] + 1) <= 150 and 45 <= (box[3] - box[1] + 1) <= 120
-            ]
         if not enemy_boxes:
             raise RuntimeError("Enemy frames could not be extracted from enemy sprite sheet.")
-        enemy_frames = [
-            self._scaled(self._pil_to_surface(self._pil_crop(enemy_image, box, pad=2)), 76, 64)
-            for box in enemy_boxes[:6]
-        ]
+
+        enemy_rows = self._group_boxes_by_rows(enemy_boxes, row_gap=44.0, min_per_row=3)
+        if len(enemy_rows) < 4:
+            enemy_rows = [enemy_boxes[:6], enemy_boxes[:6], enemy_boxes[6:12], enemy_boxes[-6:]]
+
+        walker_boxes = enemy_rows[0]
+        skater_boxes = enemy_rows[1]
+        blob_boxes = enemy_rows[2]
+        bat_boxes = enemy_rows[-1][:4]
+
+        enemy_variants = {
+            "walker": EnemyVariant(
+                key="walker",
+                frames=self._build_uniform_frames(enemy_image, walker_boxes, (76, 64), limit=6, pingpong=True),
+                behavior="ground",
+                base_speed=116.0,
+                size=(60, 54),
+            ),
+            "skater": EnemyVariant(
+                key="skater",
+                frames=self._build_uniform_frames(enemy_image, skater_boxes, (78, 64), limit=6, pingpong=True),
+                behavior="ground",
+                base_speed=132.0,
+                size=(60, 52),
+            ),
+            "blob": EnemyVariant(
+                key="blob",
+                frames=self._build_uniform_frames(enemy_image, blob_boxes, (84, 62), limit=4, pingpong=True),
+                behavior="ground",
+                base_speed=94.0,
+                size=(66, 50),
+            ),
+            "bat": EnemyVariant(
+                key="bat",
+                frames=self._build_uniform_frames(enemy_image, bat_boxes, (84, 56), limit=4, pingpong=True),
+                behavior="flyer",
+                base_speed=140.0,
+                size=(62, 42),
+            ),
+        }
+        walker_fallback = enemy_variants["walker"].frames
+        if not walker_fallback:
+            raise RuntimeError("Enemy base animation frames could not be extracted.")
+        for key, variant in enemy_variants.items():
+            if not variant.frames:
+                enemy_variants[key] = EnemyVariant(
+                    key=variant.key,
+                    frames=walker_fallback,
+                    behavior=variant.behavior,
+                    base_speed=variant.base_speed,
+                    size=variant.size,
+                )
 
         return {
             "penguin_frames": penguin_frames,
             "terrain": terrain_surfaces,
             "items": item_surfaces,
-            "enemy_frames": enemy_frames,
+            "enemy_variants": enemy_variants,
         }
 
     def _scaled(self, surf: pygame.Surface, width: int, height: int) -> pygame.Surface:
@@ -812,6 +1195,7 @@ class IcePenguinGame:
     def _build_world(self) -> None:
         terrain = self.assets["terrain"]
         items = self.assets["items"]
+        settings = self.difficulty
 
         self.world_width = 9300
         self.ground_y = 610
@@ -864,6 +1248,8 @@ class IcePenguinGame:
         star_surface = self._scaled(items["star"], 46, 46)
         coin_surface = self._scaled(items["coin"], 48, 42)
         heart_surface = self._scaled(items["heart"], 46, 42)
+        self.heart_surface = heart_surface
+        self.heart_drop_chance = float(settings["heart_drop_chance"])
 
         self.collectibles: list[Collectible] = []
         collectible_points = [
@@ -891,13 +1277,31 @@ class IcePenguinGame:
             elif kind == "heart":
                 surface = heart_surface
             rect = pygame.Rect(x, y, surface.get_width(), surface.get_height())
-            self.collectibles.append(Collectible(rect=rect, surface=surface, kind=kind, phase=random.random() * math.tau))
+            counts_for_goal = kind in ("star", "coin")
+            self.collectibles.append(
+                Collectible(
+                    rect=rect,
+                    surface=surface,
+                    kind=kind,
+                    counts_for_goal=counts_for_goal,
+                    dynamic=False,
+                    phase=random.random() * math.tau,
+                )
+            )
 
-        enemy_frames = self.assets["enemy_frames"]
+        enemy_variants = self.assets["enemy_variants"]
+        self.enemy_speed_scale = float(settings["enemy_speed"])
+        enemy_positions = list(settings["enemy_positions"])
+        enemy_mix = list(settings["enemy_mix"])
         self.enemies: list[Enemy] = []
-        for x in [980, 2080, 3450, 5390, 7030, 7920, 8820]:
+        for i, x in enumerate(enemy_positions):
+            kind = enemy_mix[i % len(enemy_mix)] if enemy_mix else "walker"
+            variant = enemy_variants.get(kind, enemy_variants["walker"])
             floor_y = self._floor_y_at(x)
-            self.enemies.append(Enemy(x, floor_y - 54, enemy_frames))
+            spawn_y = floor_y - variant.size[1]
+            if variant.behavior == "flyer":
+                spawn_y = max(250, floor_y - 190)
+            self.enemies.append(Enemy(x, spawn_y, variant, speed_scale=self.enemy_speed_scale))
 
         self.goal_surface = self._scaled(items["goal"], 230, 170)
         self.goal_rect = pygame.Rect(self.world_width - 280, self.ground_y - 170, 230, 170)
@@ -920,9 +1324,11 @@ class IcePenguinGame:
         self.checkpoints = [120, 1800, 3600, 5600, 7600]
         self.current_checkpoint = 120
 
-        self.lives = 3
+        self.start_lives = int(settings["start_lives"])
+        self.max_lives = int(settings["max_lives"])
+        self.lives = self.start_lives
         self.score = 0
-        self.total_collectibles = len(self.collectibles)
+        self.total_collectibles = sum(1 for item in self.collectibles if item.counts_for_goal)
         self.win = False
         self.message_timer = 0.0
         self.message_text = ""
@@ -943,6 +1349,49 @@ class IcePenguinGame:
             if self.player.rect.x >= point:
                 self.current_checkpoint = point
 
+    def _spawn_heart_drop(self, x: float) -> None:
+        if self.lives >= self.max_lives:
+            return
+        if self.heart_surface is None:
+            return
+        active_hearts = sum(1 for item in self.collectibles if item.kind == "heart" and not item.picked and item.dynamic)
+        if active_hearts >= 2:
+            return
+        floor_y = self._floor_y_at(int(x))
+        y = floor_y - self.heart_surface.get_height() - 8
+        rect = pygame.Rect(
+            int(x - self.heart_surface.get_width() / 2),
+            int(y),
+            self.heart_surface.get_width(),
+            self.heart_surface.get_height(),
+        )
+        self.collectibles.append(
+            Collectible(
+                rect=rect,
+                surface=self.heart_surface,
+                kind="heart",
+                counts_for_goal=False,
+                dynamic=True,
+                phase=random.random() * math.tau,
+            )
+        )
+
+    def _trigger_ice_attack(self) -> None:
+        if self.player.try_ice_attack():
+            self._play_sfx("ice_cast")
+        else:
+            self.message_text = "Ice attack recharging..."
+            self.message_timer = 0.6
+
+    def _trigger_ice_form(self) -> None:
+        if self.player.toggle_ice_form():
+            self.message_text = "Ice form activated!"
+            self.message_timer = 1.0
+            self._play_sfx("ice_cast")
+        else:
+            self.message_text = "Ice form ended"
+            self.message_timer = 0.8
+
     def _collect_items(self) -> None:
         for item in self.collectibles:
             if item.picked:
@@ -951,19 +1400,33 @@ class IcePenguinGame:
                 continue
             item.picked = True
             if item.kind == "heart":
-                self.lives = min(5, self.lives + 1)
-                self.message_text = "ライフ +1!"
+                self.lives = min(self.max_lives, self.lives + 1)
+                self.message_text = "Life +1!"
                 self.message_timer = 1.3
                 self._play_sfx("heart")
             else:
                 self.score += item.value
                 self._play_sfx("pickup")
+                if item.kind in ("star", "coin") and not self.player.double_jump_unlocked:
+                    self.player.unlock_double_jump()
+                    self.message_text = "Double jump unlocked!"
+                    self.message_timer = 1.4
 
     def _update_enemies(self, dt: float) -> None:
+        attack_rect = self.player.ice_attack_rect()
         for enemy in self.enemies:
-            enemy.update(dt, self.platforms)
+            enemy.update(dt, self.platforms, self.world_width)
             if not enemy.alive:
                 continue
+
+            if attack_rect is not None and attack_rect.colliderect(enemy.rect):
+                enemy.alive = False
+                self.score += 55
+                self._play_sfx("ice_hit")
+                if random.random() < self.heart_drop_chance * 0.5:
+                    self._spawn_heart_drop(enemy.rect.centerx)
+                continue
+
             if not self.player.rect.colliderect(enemy.rect):
                 continue
 
@@ -973,10 +1436,12 @@ class IcePenguinGame:
                 self.player.vy = -520
                 self.score += 40
                 self._play_sfx("stomp")
+                if random.random() < self.heart_drop_chance:
+                    self._spawn_heart_drop(enemy.rect.centerx)
             elif self.player.invincible <= 0.0:
                 self.lives -= 1
                 self.player.hurt()
-                self.message_text = "イタッ!"
+                self.message_text = "Ouch!"
                 self.message_timer = 1.0
                 self._play_sfx("hurt")
                 if self.lives <= 0:
@@ -985,16 +1450,19 @@ class IcePenguinGame:
                     self._respawn()
 
     def _restart_stage(self) -> None:
-        self.lives = 3
+        self.lives = self.start_lives
         self.score = 0
+        self.collectibles = [item for item in self.collectibles if not item.dynamic]
         for collectible in self.collectibles:
             collectible.picked = False
         for enemy in self.enemies:
             enemy.alive = True
-            enemy.vx = random.choice([-120.0, 120.0])
+            enemy.vx = random.choice([-enemy.base_speed, enemy.base_speed]) * self.enemy_speed_scale
+            if enemy.behavior == "flyer":
+                enemy.pos.y = enemy.base_y
         self.current_checkpoint = 120
         self.win = False
-        self.message_text = "最初からリスタート"
+        self.message_text = "Restarted from beginning"
         self.message_timer = 1.8
         self._respawn()
         self._play_sfx("restart")
@@ -1003,15 +1471,15 @@ class IcePenguinGame:
         if not self.player.rect.colliderect(self.goal_rect):
             return
 
-        collected = sum(1 for item in self.collectibles if item.picked)
+        collected = sum(1 for item in self.collectibles if item.picked and item.counts_for_goal)
         if collected >= self.total_collectibles:
             self.win = True
-            self.message_text = "クリア! 氷の国のスターを全部集めた!"
+            self.message_text = "Clear! Collected all stars in Ice Kingdom!"
             self.message_timer = 999.0
             self._play_sfx("clear")
         else:
             remain = self.total_collectibles - collected
-            self.message_text = f"あと{remain}個集めるとクリア!"
+            self.message_text = f"Collect {remain} more to clear!"
             self.message_timer = 1.0
 
     def _update_camera(self, dt: float) -> None:
@@ -1092,13 +1560,49 @@ class IcePenguinGame:
 
         blink = self.player.invincible > 0 and int(pygame.time.get_ticks() * 0.02) % 2 == 0
         if not blink:
-            image = self.player.current_frame()
+            image = self.player.current_frame(celebrate=self.win)
             self.screen.blit(image, (self.player.rect.x - self.camera_x - 12, self.player.rect.y - 14))
 
+        # Ice form aura and attack flash
+        if self.player.ice_form_timer > 0.0:
+            aura_r = 28 + int(abs(math.sin(pygame.time.get_ticks() * 0.012)) * 6)
+            aura = pygame.Surface((aura_r * 2 + 10, aura_r * 2 + 10), pygame.SRCALPHA)
+            pygame.draw.circle(aura, (150, 235, 255, 80), (aura_r + 5, aura_r + 5), aura_r)
+            self.screen.blit(
+                aura,
+                (
+                    self.player.rect.centerx - self.camera_x - aura_r - 5,
+                    self.player.rect.centery - aura_r - 12,
+                ),
+            )
+
+        attack_rect = self.player.ice_attack_rect()
+        if attack_rect is not None:
+            fx = pygame.Surface((attack_rect.width, attack_rect.height), pygame.SRCALPHA)
+            pygame.draw.ellipse(fx, (180, 245, 255, 105), fx.get_rect(), 0)
+            pygame.draw.ellipse(fx, (80, 220, 250, 170), fx.get_rect(), 3)
+            self.screen.blit(fx, (attack_rect.x - self.camera_x, attack_rect.y))
+
     def _draw_ui(self) -> None:
-        collected = sum(1 for item in self.collectibles if item.picked)
+        collected = sum(1 for item in self.collectibles if item.picked and item.counts_for_goal)
         hud_text = f"SCORE {self.score:04d}   STARS {collected}/{self.total_collectibles}"
         self.screen.blit(self.font.render(hud_text, True, (20, 59, 89)), (24, 22))
+        mode_text = f"MODE {self.difficulty['label']}"
+        self.screen.blit(self.font_small.render(mode_text, True, (20, 59, 89)), (24, 56))
+        if self.player.double_jump_unlocked:
+            self.screen.blit(self.font_small.render("DOUBLE JUMP", True, (20, 59, 89)), (24, 82))
+        ice_text = "ICE ATTACK READY [X]"
+        ice_color = (17, 108, 148)
+        if self.player.ice_cooldown > 0.0:
+            ice_text = f"ICE ATTACK {self.player.ice_cooldown:0.1f}s"
+            ice_color = (80, 126, 150)
+        self.screen.blit(self.font_small.render(ice_text, True, ice_color), (24, 108))
+        form_text = "ICE FORM [I]"
+        form_color = (17, 108, 148)
+        if self.player.ice_form_timer > 0.0:
+            form_text = f"ICE FORM {self.player.ice_form_timer:0.1f}s"
+            form_color = (60, 160, 192)
+        self.screen.blit(self.font_small.render(form_text, True, form_color), (24, 132))
 
         for i in range(self.lives):
             x = 24 + i * 46
@@ -1116,8 +1620,8 @@ class IcePenguinGame:
             self.screen.blit(msg, (x + 13, y + 7))
 
         if self.win:
-            text = self.font.render("CLEAR! おめでとう!", True, (16, 90, 125))
-            sub = self.font_small.render("R キーでリトライ", True, (16, 90, 125))
+            text = self.font.render("CLEAR! Congratulations!", True, (16, 90, 125))
+            sub = self.font_small.render("Press R to retry", True, (16, 90, 125))
             panel = pygame.Surface((text.get_width() + 80, 140), pygame.SRCALPHA)
             panel.fill((235, 252, 255, 218))
             px = (SCREEN_W - panel.get_width()) // 2
@@ -1125,6 +1629,45 @@ class IcePenguinGame:
             self.screen.blit(panel, (px, py))
             self.screen.blit(text, (px + 40, py + 35))
             self.screen.blit(sub, (px + 40, py + 82))
+
+    def _draw_mode_select(self) -> None:
+        self._draw_background()
+        overlay = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        overlay.fill((225, 245, 255, 120))
+        self.screen.blit(overlay, (0, 0))
+
+        title = self.font_title.render("Choose Your Mode", True, (16, 90, 125))
+        self.screen.blit(title, ((SCREEN_W - title.get_width()) // 2, 92))
+
+        box_w = 340
+        box_h = 140
+        gap = 34
+        total_w = box_w * 3 + gap * 2
+        start_x = (SCREEN_W - total_w) // 2
+        y = 240
+
+        for i, key in enumerate(DIFFICULTY_OPTIONS):
+            setting = DIFFICULTY_SETTINGS[key]
+            x = start_x + i * (box_w + gap)
+            selected = i == self.mode_menu_index
+            card = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
+            card.fill((239, 252, 255, 238 if selected else 198))
+            border_color = (41, 153, 196) if selected else (111, 180, 209)
+            self.screen.blit(card, (x, y))
+            pygame.draw.rect(self.screen, border_color, (x, y, box_w, box_h), 4 if selected else 2, border_radius=16)
+
+            label = self.font_mode.render(setting["label"], True, (17, 100, 138))
+            desc = self.font_mode_desc.render(setting["description"], True, (26, 104, 137))
+            lives = self.font_mode_desc.render(f"Starting Lives {setting['start_lives']}", True, (26, 104, 137))
+            self.screen.blit(label, (x + 18, y + 20))
+            self.screen.blit(desc, (x + 18, y + 62))
+            self.screen.blit(lives, (x + 18, y + 94))
+
+        info = self.font_small.render("Use Left/Right to choose, Enter to start", True, (19, 88, 120))
+        sound_hint = self.font_small.render("M: Audio ON/OFF", True, (19, 88, 120))
+        self.screen.blit(info, ((SCREEN_W - info.get_width()) // 2, 460))
+        self.screen.blit(sound_hint, ((SCREEN_W - sound_hint.get_width()) // 2, 492))
+        pygame.display.flip()
 
     def update(self, dt: float, keys: pygame.key.ScancodeWrapper) -> None:
         if self.win:
@@ -1136,7 +1679,9 @@ class IcePenguinGame:
         if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
             moving += 1.0
 
-        self.player.update(dt, moving, self.platforms)
+        jumped = self.player.update(dt, moving, self.platforms)
+        if jumped:
+            self._play_sfx("jump")
         self._update_checkpoint()
 
         if self.player.rect.top > SCREEN_H + 260:
@@ -1172,21 +1717,42 @@ class IcePenguinGame:
                 if event.type == pygame.QUIT:
                     running = False
                 elif event.type == pygame.KEYDOWN:
-                    if event.key in (pygame.K_SPACE, pygame.K_w, pygame.K_UP, pygame.K_z):
-                        jump_pressed = True
-                    elif event.key == pygame.K_r:
-                        self._restart_stage()
-                    elif event.key == pygame.K_m:
-                        self._toggle_mute()
+                    if self.game_state == "mode_select":
+                        if event.key in (pygame.K_LEFT, pygame.K_a, pygame.K_UP, pygame.K_w):
+                            self.mode_menu_index = (self.mode_menu_index - 1) % len(DIFFICULTY_OPTIONS)
+                        elif event.key in (pygame.K_RIGHT, pygame.K_d, pygame.K_DOWN, pygame.K_s):
+                            self.mode_menu_index = (self.mode_menu_index + 1) % len(DIFFICULTY_OPTIONS)
+                        elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+                            selected = DIFFICULTY_OPTIONS[self.mode_menu_index]
+                            self._set_difficulty(selected)
+                            self._build_world()
+                            self.game_state = "playing"
+                            self.message_text = f"Start in {self.difficulty['label']} mode!"
+                            self.message_timer = 1.4
+                            self._play_sfx("pickup")
+                        elif event.key == pygame.K_m:
+                            self._toggle_mute()
+                    else:
+                        if event.key in (pygame.K_SPACE, pygame.K_w, pygame.K_UP, pygame.K_z):
+                            jump_pressed = True
+                        elif event.key in (pygame.K_x, pygame.K_c, pygame.K_f):
+                            self._trigger_ice_attack()
+                        elif event.key == pygame.K_i:
+                            self._trigger_ice_form()
+                        elif event.key == pygame.K_r:
+                            self._restart_stage()
+                        elif event.key == pygame.K_m:
+                            self._toggle_mute()
 
-            if jump_pressed:
-                if self.player.on_ground:
-                    self._play_sfx("jump")
-                self.player.queue_jump()
+            if self.game_state == "mode_select":
+                self._draw_mode_select()
+            else:
+                if jump_pressed:
+                    self.player.queue_jump()
 
-            keys = pygame.key.get_pressed()
-            self.update(dt, keys)
-            self.draw()
+                keys = pygame.key.get_pressed()
+                self.update(dt, keys)
+                self.draw()
 
             frames += 1
             if smoke_frames is not None and frames >= smoke_frames:
